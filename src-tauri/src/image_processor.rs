@@ -934,6 +934,158 @@ mod tests {
         assert_eq!(frontend, backend);
     }
 
+    /// 上半分が赤、下半分が青の JPEG。向きが正しく付いたかを色の位置で見分ける。
+    /// 緑に模様を入れるのは、単色だと `raw_preview` の最小バイト長に届かないため。
+    fn two_tone_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(width, height, |x, y| {
+            let g = ((x * 7) ^ (y * 13)) as u8 / 4;
+            if y < height / 2 {
+                image::Rgb([220, g, 20])
+            } else {
+                image::Rgb([20, g, 220])
+            }
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    }
+
+    /// (タグ, 型, 個数, 値)
+    type IfdEntry = (u16, u16, u32, u32);
+
+    /// ソニーの ARW（ILCE-7M5 の実ファイルで確かめた IFD の並び）を模した TIFF を組む。
+    ///
+    /// - IFD0: メーカー・機種・向きと、中くらいの JPEG
+    /// - IFD0 の SubIFD: RAW 本体（ロスレス JPEG なので絵としては読めない）
+    /// - IFD1: 160x120 の JPEG
+    /// - IFD2: いちばん大きい JPEG
+    fn sony_like_arw(model: &str, orientation: u32) -> Vec<u8> {
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        const ASCII: u16 = 2;
+
+        // SOI + SOF3（ロスレス、14bit、7168x5120、1成分）
+        let mut raw_body = vec![
+            0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x0B, 14, 0x14, 0x00, 0x1C, 0x00, 1, 1, 0x11, 0,
+        ];
+        raw_body.resize(64 * 1024, 0x5A);
+
+        let mut blobs = Vec::new();
+        let mut put = |bytes: &[u8]| -> (u32, u32) {
+            // 先頭の 1024 バイトは IFD の置き場所
+            let at = 1024 + blobs.len() as u32;
+            blobs.extend_from_slice(bytes);
+            (at, bytes.len() as u32)
+        };
+        let make = put(b"SONY\0");
+        let model = put(format!("{model}\0").as_bytes());
+        let medium = put(&two_tone_jpeg(1616, 1080));
+        let raw = put(&raw_body);
+        let tiny = put(&two_tone_jpeg(160, 120));
+        let full = put(&two_tone_jpeg(2400, 1600));
+
+        let (ifd0, sub, ifd1, ifd2) = (8u32, 256u32, 512u32, 768u32);
+        // (置く位置, 次の IFD, エントリ)
+        let ifds: [(u32, u32, Vec<IfdEntry>); 4] = [
+            (
+                ifd0,
+                ifd1,
+                vec![
+                    (0x0103, SHORT, 1, 6),
+                    (0x010F, ASCII, make.1, make.0),
+                    (0x0110, ASCII, model.1, model.0),
+                    (0x0112, SHORT, 1, orientation),
+                    (0x014A, LONG, 1, sub),
+                    (0x0201, LONG, 1, medium.0),
+                    (0x0202, LONG, 1, medium.1),
+                ],
+            ),
+            (
+                sub,
+                0,
+                vec![
+                    (0x0100, LONG, 1, 7168),
+                    (0x0101, LONG, 1, 5120),
+                    (0x0103, SHORT, 1, 7),
+                    (0x0111, LONG, 1, raw.0),
+                    (0x0117, LONG, 1, raw.1),
+                ],
+            ),
+            (
+                ifd1,
+                ifd2,
+                vec![(0x0201, LONG, 1, tiny.0), (0x0202, LONG, 1, tiny.1)],
+            ),
+            (
+                ifd2,
+                0,
+                vec![(0x0201, LONG, 1, full.0), (0x0202, LONG, 1, full.1)],
+            ),
+        ];
+
+        let mut out = b"II\x2a\x00".to_vec();
+        out.extend_from_slice(&ifd0.to_le_bytes());
+        for (at, next, entries) in ifds {
+            assert!(out.len() <= at as usize);
+            out.resize(at as usize, 0);
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, typ, count, value) in entries {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&typ.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&next.to_le_bytes());
+        }
+        out.resize(1024, 0);
+        out.extend_from_slice(&blobs);
+        out
+    }
+
+    /// 再発防止: `rawloader` の機種表に無いカメラの ARW が表示できなかった
+    /// （ILCE-7M5 は "Couldn't find camera" で、サムネイルもプレビューも作れなかった）。
+    ///
+    /// 機種名は架空のもの。実在の機種にすると、`rawloader` が対応した時点で
+    /// 「機種表に無い」という前提が崩れる。
+    #[test]
+    fn test_arw_from_a_camera_unknown_to_rawloader_is_displayable() {
+        let dir = tempdir().unwrap();
+        let thumb_path = dir.path().join("thumb.jpg");
+        let preview_path = dir.path().join("preview.jpg");
+
+        // (向き, サムネイル, プレビュー)。8 は左に90度回す縦位置
+        for (orientation, thumb_size, preview_size) in
+            [(1, (300, 200), (2000, 1333)), (8, (200, 300), (1333, 2000))]
+        {
+            let arw = dir.path().join(format!("orientation{orientation}.ARW"));
+            fs::write(&arw, sony_like_arw("ILCE-UNKNOWN", orientation)).unwrap();
+
+            let err = load_raw_image(&arw).unwrap_err().to_string();
+            assert!(
+                err.contains("ILCE-UNKNOWN"),
+                "機種表に無いことが理由で現像に失敗するはず: {err}"
+            );
+
+            generate_thumbnail(&arw, &thumb_path).unwrap();
+            generate_preview(&arw, &preview_path).unwrap();
+
+            for (path, size) in [(&thumb_path, thumb_size), (&preview_path, preview_size)] {
+                let img = image::open(path).unwrap().to_rgb8();
+                assert_eq!(img.dimensions(), size, "向き {orientation}");
+
+                // 元の上半分（赤）は、向き 1 では上、向き 8 では左に来る
+                let (w, h) = img.dimensions();
+                let (red, blue) = if orientation == 1 {
+                    ((w / 2, h / 4), (w / 2, h * 3 / 4))
+                } else {
+                    ((w / 4, h / 2), (w * 3 / 4, h / 2))
+                };
+                let is_red = |(x, y)| img.get_pixel(x, y)[0] > img.get_pixel(x, y)[2];
+                assert!(is_red(red) && !is_red(blue), "向き {orientation} が違う");
+            }
+        }
+    }
+
     #[test]
     fn test_image_info_has_correct_fields() {
         let dir = tempdir().unwrap();
