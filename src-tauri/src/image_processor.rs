@@ -6,7 +6,7 @@ use image::{DynamicImage, ImageFormat};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -395,12 +395,7 @@ pub fn write_preview_jpeg(preview: &DynamicImage, output_path: &Path) -> Result<
     // 書きかけのファイルを <img> が読んだり、exists() が真になって未完成のまま
     // キャッシュ扱いされたりする。rename は同じディレクトリ内なら一度に置き換わる。
     let tmp_path = temp_path_for(output_path);
-    let written = (|| -> Result<()> {
-        let mut tmp_file = std::fs::File::create(&tmp_path)?;
-        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut tmp_file, 90);
-        preview.write_with_encoder(encoder)?;
-        Ok(())
-    })();
+    let written = (|| -> Result<()> { encode_preview_jpeg(preview, File::create(&tmp_path)?) })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
@@ -416,6 +411,19 @@ pub fn write_preview_jpeg(preview: &DynamicImage, output_path: &Path) -> Result<
         return Err(e.into());
     }
 
+    Ok(())
+}
+
+/// プレビューを JPEG にして `writer` へ書く。
+///
+/// エンコーダはほぼ1バイトずつ書くので、必ずバッファを挟む。ファイルに直接書かせると
+/// 1枚ごとに膨大な数のシステムコールになり、エンコードそのものより桁違いに遅い。
+fn encode_preview_jpeg<W: Write>(preview: &DynamicImage, writer: W) -> Result<()> {
+    let mut buffered = BufWriter::new(writer);
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffered, 90);
+    preview.write_with_encoder(encoder)?;
+    // drop 時の書き出しは失敗しても黙って捨てられるので、ここで確かめる
+    buffered.flush()?;
     Ok(())
 }
 
@@ -899,6 +907,62 @@ mod tests {
         assert!(ensure_preview(&raw, previews.path()).is_err());
         // 失敗したとき、書きかけのプレビューも一時ファイルも残さない
         assert_eq!(fs::read_dir(previews.path()).unwrap().count(), 0);
+    }
+
+    /// 再発防止: バッファなしで書くと、プレビューの保存がエンコードの数十倍遅くなる。
+    /// 時間は環境で揺れるので、書き込みの回数で見る。
+    #[test]
+    fn test_encode_preview_writes_in_large_chunks() {
+        #[derive(Default)]
+        struct CountingWriter {
+            writes: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(400, 300, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 13) as u8, (x ^ y) as u8])
+        }));
+        let mut out = CountingWriter::default();
+        encode_preview_jpeg(&img, &mut out).unwrap();
+
+        // 最後まで書き出されていて、絵として読めること
+        let decoded = image::load_from_memory_with_format(&out.bytes, ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (400, 300));
+
+        assert!(
+            out.writes <= out.bytes.len() / 4096 + 1,
+            "{} バイトを {} 回に分けて書いた",
+            out.bytes.len(),
+            out.writes
+        );
+    }
+
+    /// 小さい絵はバッファに収まり、書き出しは最後の flush だけになる。
+    /// その失敗を捨てると、空のプレビューを完成品としてキャッシュしてしまう。
+    #[test]
+    fn test_encode_preview_reports_a_failed_final_write() {
+        struct FullDisk;
+        impl Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let img = DynamicImage::ImageRgb8(image::RgbImage::new(16, 16));
+        assert!(encode_preview_jpeg(&img, FullDisk).is_err());
     }
 
     #[test]
